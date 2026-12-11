@@ -6,12 +6,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version to publish, e.g. v0.1.0 (blank = build only)"
+        description: "Release version to publish (blank = short commit id)"
         required: false
         type: string
 
 permissions:
   contents: write
+
+env:
+  VERSION: ${{ inputs.version }}
 
 concurrency:
   group: build
@@ -61,10 +64,9 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
-          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          version="${VERSION:-dev}"
+          version="${VERSION:-${GITHUB_SHA::7}}"
           mkdir -p dist
           go build -trimpath \
             -ldflags "-s -w -buildid= -X main.version=${version}" \
@@ -102,11 +104,9 @@ jobs:
           [ "$code" = "401" ]
 
       - name: Package
-        env:
-          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          version="${VERSION:-dev}"
+          version="${VERSION:-${GITHUB_SHA::7}}"
           mkdir -p artifacts
           name="tiny-server-${version}-${{ matrix.goos }}-${{ matrix.goarch }}"
           mkdir -p "pkg/${name}"
@@ -128,7 +128,6 @@ jobs:
 
   release:
     needs: build
-    if: inputs.version != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -139,9 +138,9 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          VERSION="${VERSION:-${GITHUB_SHA::7}}"
           ls -l artifacts
           if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$VERSION" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
