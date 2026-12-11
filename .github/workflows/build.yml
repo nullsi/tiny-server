@@ -1,0 +1,151 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version to publish, e.g. v0.1.0 (blank = build only)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - run: go vet ./...
+      - run: go test ./...
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: ""
+            archive: tar.gz
+          - goos: linux
+            goarch: arm64
+            ext: ""
+            archive: tar.gz
+          - goos: windows
+            goarch: amd64
+            ext: ".exe"
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${VERSION:-dev}"
+          mkdir -p dist
+          go build -trimpath \
+            -ldflags "-s -w -buildid= -X main.version=${version}" \
+            -o "dist/tiny-server${{ matrix.ext }}" .
+          size=$(stat -c%s "dist/tiny-server${{ matrix.ext }}")
+          echo "plain binary: ${size} bytes"
+          if [ "$size" -ge 10000000 ]; then
+            echo "::warning::plain binary is ${size} bytes, over the 10 MB goal"
+          fi
+
+      - name: Smoke test (linux/amd64)
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: |
+          set -euo pipefail
+          ./dist/tiny-server -version
+          mkdir -p smoke/www
+          echo 'hello from file server' > smoke/www/index.html
+          python3 -m http.server 19090 --bind 127.0.0.1 --directory smoke/www &
+          upstream_pid=$!
+          ./dist/tiny-server -listen 127.0.0.1:18080 -root smoke/www \
+            -proxy /api/=http://127.0.0.1:19090 -auth alice:s3cret &
+          server_pid=$!
+          trap 'kill "$server_pid" "$upstream_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            curl -fsS -u alice:s3cret http://127.0.0.1:18080/ -o smoke/file.out && break
+            sleep 0.5
+          done
+          grep -q 'hello from file server' smoke/file.out
+          curl -fsS -u alice:s3cret http://127.0.0.1:18080/api/index.html -o smoke/proxy.out
+          grep -q 'hello from file server' smoke/proxy.out
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)
+          [ "$code" = "401" ]
+
+      - name: Package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${VERSION:-dev}"
+          mkdir -p artifacts
+          name="tiny-server-${version}-${{ matrix.goos }}-${{ matrix.goarch }}"
+          mkdir -p "pkg/${name}"
+          cp "dist/tiny-server${{ matrix.ext }}" "pkg/${name}/tiny-server${{ matrix.ext }}"
+          cp README.md config.example.json LICENSE "pkg/${name}/"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd pkg && zip -9qr "../artifacts/${name}.zip" "${name}")
+          else
+            tar -I 'gzip -9' -cf "artifacts/${name}.tar.gz" -C pkg "${name}"
+          fi
+          (cd artifacts && sha256sum "${name}.${{ matrix.archive }}" > "${name}.${{ matrix.archive }}.sha256")
+          ls -l artifacts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tiny-server-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: artifacts/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: inputs.version != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          ls -l artifacts
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$VERSION" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$VERSION" artifacts/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "tiny-server ${VERSION}" \
+              --notes "Minimal plain-HTTP file server + reverse proxy (Go standard library only), with basic auth. Builds for linux/amd64, linux/arm64 and windows/amd64, with SHA-256 checksums."
+          fi
