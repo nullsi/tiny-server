@@ -93,7 +93,10 @@ jobs:
             sleep 0.5
           done
           grep -q 'hello from file server' smoke/file.out
-          curl -fsS -u alice:s3cret http://127.0.0.1:18080/api/index.html -o smoke/proxy.out
+          for _ in $(seq 1 30); do
+            curl -fsS -u alice:s3cret http://127.0.0.1:18080/api/index.html -o smoke/proxy.out && break
+            sleep 0.5
+          done
           grep -q 'hello from file server' smoke/proxy.out
           code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)
           [ "$code" = "401" ]
