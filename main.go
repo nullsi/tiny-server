@@ -1,9 +1,10 @@
 // tiny-server is a minimal plain-HTTP file server and reverse proxy
 // built only on the Go standard library, so the binary stays small
-// (goal: under 10 MB uncompressed, no packers).
+// (under 10 MB uncompressed). It supports redirects, custom response
+// headers, and HTTP Basic authentication.
 //
-// It is not Caddy and does not read Caddyfiles. Configuration is a
-// small JSON file and/or command-line flags; see README.md.
+// Configuration is a small JSON file and/or command-line flags;
+// see README.md.
 package main
 
 import (

@@ -1,9 +1,10 @@
 # tiny-server
 
 A minimal plain-HTTP **file server + reverse proxy** in a single small
-binary. Written in Go using only the standard library — no Caddy, no
-plugins, no certificate/ACME code. The goal is a binary **under 10 MB**
-uncompressed, with no packers.
+binary, written in Go using only the standard library. It serves static
+files, reverse-proxies to HTTP/HTTPS upstreams, and supports redirects,
+custom response headers, and HTTP Basic authentication, configured by
+flags or a JSON config file. The binary is **under 10 MB** uncompressed.
 
 Builds are published for `linux/amd64`, `linux/arm64`, and
 `windows/amd64`.
