@@ -1,0 +1,31 @@
+{
+    "access_log": true,
+    "browse": false,
+    "hide_dotfiles": true,
+    "listen": ":8080",
+    "root": "/srv/www",
+    "routes": [
+        {
+            "basic_auth": {
+                "password": "sha256:REPLACE_WITH_SHA256_HEX_OF_PASSWORD",
+                "realm": "api",
+                "username": "alice"
+            },
+            "path": "/api/",
+            "proxy": "http://127.0.0.1:9000",
+            "strip_prefix": true
+        },
+        {
+            "path": "/old/",
+            "redirect": "/new{path}",
+            "status": 301
+        },
+        {
+            "headers": {
+                "X-Content-Type-Options": "nosniff"
+            },
+            "path": "/",
+            "root": "/srv/www"
+        }
+    ]
+}
