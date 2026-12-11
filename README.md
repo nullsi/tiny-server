@@ -4,7 +4,7 @@ A minimal plain-HTTP **file server + reverse proxy** in a single small
 binary, written in Go using only the standard library. It serves static
 files, reverse-proxies to HTTP/HTTPS upstreams, and supports redirects,
 custom response headers, and HTTP Basic authentication, configured by
-flags or a JSON config file. The binary is **under 10 MB** uncompressed.
+flags or a JSON config file.
 
 Builds are published for `linux/amd64`, `linux/arm64`, and
 `windows/amd64`.
@@ -71,7 +71,7 @@ terminator or a trusted LAN/VPN.
 
 ## Releases
 
-Pushing to `main` builds and size-checks all platforms. To publish a
+Pushing to `main` builds all platforms. To publish a
 release, run the **Build** workflow manually with a version such as
 `v0.1.0`; it builds, smoke-tests, and creates the GitHub Release with
 archives plus SHA-256 checksums.
