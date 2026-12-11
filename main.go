@@ -77,6 +77,11 @@ func boolOr(p *bool, def bool) bool {
 	return *p
 }
 
+// origPathKey carries the request path before strip_prefix removed
+// the route prefix, so handlers can build redirects in the original
+// URL space ("/files" strips to "/", indistinguishable from "/files/").
+type origPathKey struct{}
+
 type routeHandler struct {
 	route   Route
 	handler http.Handler
@@ -290,7 +295,14 @@ func (s *server) buildHandler(r Route) (http.Handler, error) {
 		}
 		browse := boolOr(r.Browse, s.cfg.Browse)
 		hideDot := boolOr(s.cfg.HideDotfiles, true)
-		h = fileHandler(root, browse, hideDot)
+		// When the route strips its prefix, fileHandler sees only the
+		// stripped path; it needs the prefix to build redirect targets
+		// in the original URL space.
+		prefix := ""
+		if r.StripPrefix && r.Path != "/" {
+			prefix = strings.TrimSuffix(r.Path, "/")
+		}
+		h = fileHandler(root, browse, hideDot, prefix)
 	}
 	if len(r.Headers) > 0 {
 		headers := r.Headers
@@ -414,7 +426,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		req := r
 		if rh.route.StripPrefix && rh.route.Path != "/" {
-			clone := r.Clone(r.Context())
+			clone := r.Clone(context.WithValue(r.Context(), origPathKey{}, r.URL.Path))
 			u := *r.URL
 			u.Path = stripPrefix(rh.route.Path, r.URL.Path)
 			u.RawPath = ""
@@ -449,7 +461,7 @@ func stripPrefix(prefix, p string) string {
 	return rest
 }
 
-func fileHandler(root string, browse, hideDotfiles bool) http.Handler {
+func fileHandler(root string, browse, hideDotfiles bool, urlPrefix string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -472,6 +484,21 @@ func fileHandler(root string, browse, hideDotfiles bool) http.Handler {
 			return
 		}
 		if info.IsDir() {
+			// Redirect /dir to /dir/ so relative links in index.html
+			// and in directory listings resolve inside the directory
+			// instead of its parent.
+			origPath, _ := r.Context().Value(origPathKey{}).(string)
+			if origPath == "" {
+				origPath = urlPrefix + r.URL.Path
+			}
+			if !strings.HasSuffix(origPath, "/") {
+				target := (&url.URL{Path: origPath + "/"}).String()
+				if r.URL.RawQuery != "" {
+					target += "?" + r.URL.RawQuery
+				}
+				http.Redirect(w, r, target, http.StatusMovedPermanently)
+				return
+			}
 			index := filepath.Join(full, "index.html")
 			if st, err := os.Stat(index); err == nil && !st.IsDir() {
 				serveFile(w, r, index, st)

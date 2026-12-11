@@ -152,6 +152,46 @@ func TestProxyFlagKeepsFileServer(t *testing.T) {
 	}
 }
 
+// A directory requested without a trailing slash must redirect to
+// the slash form, or relative links in index.html and listings
+// resolve against the parent directory.
+func TestDirectoryRedirect(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "sub", "index.html"), []byte("sub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := testServer(t, Config{Root: root})
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sub", nil))
+	if rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != "/sub/" {
+		t.Errorf("GET /sub = %d Location %q, want 301 /sub/", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sub/", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "sub" {
+		t.Errorf("GET /sub/ = %d %q, want 200 sub", rec.Code, rec.Body.String())
+	}
+
+	// With strip_prefix, the redirect must keep the route prefix.
+	s = testServer(t, Config{Routes: []Route{
+		{Path: "/files/", Root: root, StripPrefix: true},
+	}})
+	for _, tc := range []struct{ path, want string }{
+		{"/files", "/files/"},
+		{"/files/sub", "/files/sub/"},
+	} {
+		rec = httptest.NewRecorder()
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != tc.want {
+			t.Errorf("GET %s = %d Location %q, want 301 %s", tc.path, rec.Code, rec.Header().Get("Location"), tc.want)
+		}
+	}
+}
+
 func TestPathMatches(t *testing.T) {
 	for _, tc := range []struct {
 		prefix, path string

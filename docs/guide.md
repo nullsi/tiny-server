@@ -162,7 +162,9 @@ if none match, the response is `404 Not Found`.
 - Only `GET` and `HEAD` are allowed; other methods get `405`.
 - A directory request serves `index.html` inside it when present.
   Without one, it returns a directory listing if `browse` is on,
-  otherwise `404`.
+  otherwise `404`. A directory requested without a trailing slash
+  (`/dir`) redirects to the slash form (`/dir/`) so relative links
+  resolve inside the directory.
 - Range requests (`Range: bytes=...`), conditional requests
   (`If-Modified-Since`, `If-None-Match`), and content-type detection
   are handled, so resumable downloads and browser caching work.
