@@ -192,6 +192,26 @@ func TestDirectoryRedirect(t *testing.T) {
 	}
 }
 
+// An empty password must be a startup error, not a credential anyone
+// can guess: {"username": "alice"} with no password field would
+// otherwise accept alice with an empty password.
+func TestBasicAuthRequiresPassword(t *testing.T) {
+	off := false
+	for _, cfg := range []Config{
+		{AccessLog: &off, BasicAuth: &BasicAuth{Username: "alice"}},
+		{AccessLog: &off, Routes: []Route{
+			{Path: "/", BasicAuth: &BasicAuth{Username: "alice"}},
+		}},
+	} {
+		if _, err := newServer(cfg); err == nil {
+			t.Errorf("newServer(%+v) succeeded, want error", cfg)
+		}
+	}
+	if err := run([]string{"-auth", "alice:"}); err == nil {
+		t.Error("run(-auth alice:) succeeded, want error")
+	}
+}
+
 func TestPathMatches(t *testing.T) {
 	for _, tc := range []struct {
 		prefix, path string

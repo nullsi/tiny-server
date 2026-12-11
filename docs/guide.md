@@ -259,7 +259,8 @@ Or in the config, globally and/or per route. A route's own
 }
 ```
 
-Fields: `username` (required), `password`, and `realm` (the label
+Fields: `username` and `password` (both required; an empty password
+is a startup error), and `realm` (the label
 browsers show in the login prompt; default `Restricted`).
 
 Requests without valid credentials get `401 Unauthorized` with a

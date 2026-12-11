@@ -155,7 +155,7 @@ func run(args []string) error {
 	}
 	if *authFlag != "" {
 		user, pass, ok := strings.Cut(*authFlag, ":")
-		if !ok || user == "" {
+		if !ok || user == "" || pass == "" {
 			return fmt.Errorf("invalid -auth, want user:password")
 		}
 		cfg.BasicAuth = &BasicAuth{Username: user, Password: pass}
@@ -330,6 +330,9 @@ func (s *server) buildHandler(r Route) (http.Handler, error) {
 func (a *BasicAuth) validate() error {
 	if a.Username == "" {
 		return errors.New("basic_auth.username is required")
+	}
+	if a.Password == "" {
+		return errors.New("basic_auth.password is required")
 	}
 	if strings.HasPrefix(a.Password, "sha256:") {
 		digest, err := hex.DecodeString(strings.TrimPrefix(a.Password, "sha256:"))
