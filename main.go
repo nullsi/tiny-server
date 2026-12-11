@@ -481,7 +481,7 @@ func fileHandler(root string, browse, hideDotfiles bool) http.Handler {
 				http.NotFound(w, r)
 				return
 			}
-			serveListing(w, r, full, clean)
+			serveListing(w, r, full, clean, hideDotfiles)
 			return
 		}
 		serveFile(w, r, full, info)
@@ -522,11 +522,20 @@ func serveFile(w http.ResponseWriter, r *http.Request, name string, info os.File
 	http.ServeContent(w, r, filepath.Base(name), info.ModTime(), f)
 }
 
-func serveListing(w http.ResponseWriter, r *http.Request, dir, urlPath string) {
+func serveListing(w http.ResponseWriter, r *http.Request, dir, urlPath string, hideDotfiles bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		http.NotFound(w, r)
 		return
+	}
+	if hideDotfiles {
+		visible := entries[:0]
+		for _, e := range entries {
+			if !strings.HasPrefix(e.Name(), ".") {
+				visible = append(visible, e)
+			}
+		}
+		entries = visible
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].IsDir() != entries[j].IsDir() {

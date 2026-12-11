@@ -9,6 +9,8 @@ flags or a JSON config file.
 Builds are published for `linux/amd64`, `linux/arm64`, and
 `windows/amd64`.
 
+Full documentation: [docs/guide.md](docs/guide.md).
+
 ## Usage
 
 Serve the current directory on port 8080:
