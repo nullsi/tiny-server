@@ -71,10 +71,10 @@ terminator or a trusted LAN/VPN.
 
 ## Releases
 
-Pushing to `main` builds all platforms. To publish a
-release, run the **Build** workflow manually with a version such as
-`v0.1.0`; it builds, smoke-tests, and creates the GitHub Release with
-archives plus SHA-256 checksums.
+Pushing to `main` builds, smoke-tests, and publishes a GitHub Release
+named after the short commit id, with archives plus SHA-256 checksums.
+To publish a different version, run the **Build** workflow manually
+with a version input.
 
 ## Build locally
 
