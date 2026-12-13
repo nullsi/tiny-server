@@ -89,7 +89,9 @@ stripped; everything else is served from `/srv/www`.
 | `-version` | —       | Print the version and exit. |
 
 Flags override the config file where they overlap (`-listen`, `-root`,
-`-browse`, `-auth`). `-proxy` routes are added in front of config
+`-browse`, `-auth`); an explicit `-browse=false` turns off listings
+enabled in the config file (a route with its own `browse` setting
+still follows that). `-proxy` routes are added in front of config
 routes. Positional arguments are rejected with an error, so
 `tiny-server myconfig.json` fails instead of silently serving the
 current directory (use `-config myconfig.json`).
@@ -143,7 +145,7 @@ Route fields:
 
 | Field           | Type   | Default | Meaning |
 |-----------------|--------|---------|---------|
-| `host`          | string | —       | Only match this `Host` (case-insensitive, port ignored). Empty matches any host. |
+| `host`          | string | —       | Only match this `Host` (case-insensitive; port and trailing root dot ignored, IPv6 brackets optional). Empty matches any host. |
 | `path`          | string | `/`     | Path prefix to match, on a segment boundary: `/api` matches `/api` and `/api/x`, but not `/apix`. |
 | `root`          | string | top-level `root` | Document root (file routes). |
 | `browse`        | bool   | top-level `browse` | Directory listings for this route. |
@@ -178,6 +180,8 @@ if none match, the response is `404 Not Found`.
   escape it. Symlinks inside the root are followed, including ones
   pointing outside it — only create such symlinks deliberately.
 - Dotfiles are hidden by default (`hide_dotfiles`).
+- Only regular files are served; FIFOs, devices and sockets in the
+  root return `404` instead of being opened.
 
 ### Reverse proxy routes
 

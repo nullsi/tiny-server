@@ -1,13 +1,18 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"flag"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func testServer(t *testing.T, cfg Config) *server {
@@ -306,5 +311,105 @@ func TestPathMatches(t *testing.T) {
 		if got := pathMatches(tc.prefix, tc.path); got != tc.want {
 			t.Errorf("pathMatches(%q, %q) = %v, want %v", tc.prefix, tc.path, got, tc.want)
 		}
+	}
+}
+
+// An explicit -browse=false must override "browse": true in the
+// config; the flag's value alone cannot distinguish "not given"
+// from "given as false".
+func TestBrowseFlagExplicitFalse(t *testing.T) {
+	for _, args := range [][]string{{}, {"-browse"}, {"-browse=false"}} {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		fs.Bool("browse", false, "")
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := flagWasSet(fs, "browse"), len(args) > 0; got != want {
+			t.Errorf("flagWasSet(%q) = %v, want %v", args, got, want)
+		}
+	}
+}
+
+// Host matching must treat equivalent spellings alike: a config
+// host with a port, a trailing root dot on either side, and an
+// IPv6 Host with or without brackets/port all name the same host.
+func TestHostMatchingNormalization(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ cfgHost, url string }{
+		{"example.com:8080", "http://example.com/"},
+		{"example.com.", "http://example.com/"},
+		{"example.com", "http://example.com./"},
+		{"[::1]", "http://[::1]/"},
+		{"::1", "http://[::1]/"},
+		{"[::1]", "http://[::1]:8080/"},
+	} {
+		s := testServer(t, Config{Routes: []Route{{Host: tc.cfgHost, Path: "/", Root: root}}})
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.url, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("config host %q, GET %s = %d, want 200", tc.cfgHost, tc.url, rec.Code)
+		}
+	}
+}
+
+func TestRunHelp(t *testing.T) {
+	for _, arg := range []string{"-h", "-help"} {
+		if err := run([]string{arg}); err != nil {
+			t.Errorf("run(%q) = %v, want nil", arg, err)
+		}
+	}
+}
+
+func TestServeWaitsForInFlight(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		io.WriteString(w, "12345")
+		w.(http.Flusher).Flush()
+		close(started)
+		<-release
+		io.WriteString(w, "67890")
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- serve(&http.Server{Handler: handler}, ln, ctx) }()
+
+	type result struct {
+		body string
+		err  error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		resp, err := http.Get("http://" + ln.Addr().String() + "/")
+		if err != nil {
+			resCh <- result{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		resCh <- result{body: string(b), err: err}
+	}()
+
+	<-started
+	cancel() // SIGTERM equivalent, mid-response
+	select {
+	case err := <-serveErr:
+		t.Fatalf("serve returned %v before in-flight request finished", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	if res := <-resCh; res.err != nil || res.body != "1234567890" {
+		t.Errorf("response = %q, err %v; want full body", res.body, res.err)
+	}
+	if err := <-serveErr; err != nil {
+		t.Errorf("serve = %v, want nil", err)
 	}
 }

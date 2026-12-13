@@ -70,6 +70,18 @@ type Route struct {
 	BasicAuth    *BasicAuth        `json:"basic_auth"`
 }
 
+// flagWasSet reports whether the named flag was given explicitly,
+// as opposed to left at its default.
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
 func boolOr(p *bool, def bool) bool {
 	if p == nil {
 		return def
@@ -118,6 +130,10 @@ func run(args []string) error {
 	var proxies proxyFlags
 	fs.Var(&proxies, "proxy", "reverse proxy route, repeatable: /api/=http://127.0.0.1:9000")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			// -h/-help: usage already printed; not an error.
+			return nil
+		}
 		return err
 	}
 	if fs.NArg() > 0 {
@@ -161,8 +177,11 @@ func run(args []string) error {
 	if *root != "" {
 		cfg.Root = *root
 	}
-	if *browse {
-		cfg.Browse = true
+	if flagWasSet(fs, "browse") {
+		// An explicit -browse=false must override "browse": true in
+		// the config; checking only *browse would leave directory
+		// listings on despite the flag.
+		cfg.Browse = *browse
 	}
 	if *authFlag != "" {
 		user, pass, ok := strings.Cut(*authFlag, ":")
@@ -203,15 +222,35 @@ func run(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return err
+	}
+	log.Printf("tiny-server %s listening on %s (root %s)", version, cfg.Listen, cfg.Root)
+	return serve(httpSrv, ln, ctx)
+}
+
+// serve runs httpSrv until ctx is cancelled (SIGINT/SIGTERM), then
+// shuts down gracefully, waiting up to 10 seconds for in-flight
+// requests. Serve returns ErrServerClosed as soon as Shutdown
+// closes the listener, so shutdown completion must be awaited
+// explicitly or the process exits mid-response.
+func serve(httpSrv *http.Server, ln net.Listener, ctx context.Context) error {
+	shutdownDone := make(chan struct{})
 	go func() {
 		<-ctx.Done()
+		defer close(shutdownDone)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("tiny-server %s listening on %s (root %s)", version, cfg.Listen, cfg.Root)
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := httpSrv.Serve(ln); err != nil {
+		if errors.Is(err, http.ErrServerClosed) {
+			<-shutdownDone
+			return nil
+		}
 		return err
 	}
 	return nil
@@ -264,13 +303,7 @@ func newServer(cfg Config) (*server, error) {
 		if strings.Contains(r.Host, "://") {
 			return nil, fmt.Errorf("route %s: host %q must be a hostname, not a URL", r.Path, r.Host)
 		}
-		// Incoming Host values have their port stripped before
-		// matching (see ServeHTTP), so strip it here too: a config
-		// host of "example.com:8080" would otherwise never match.
-		if h, _, err := net.SplitHostPort(r.Host); err == nil {
-			r.Host = h
-		}
-		r.Host = strings.Trim(r.Host, "[]")
+		r.Host = normalizeHost(r.Host)
 		h, err := s.buildHandler(r)
 		if err != nil {
 			return nil, err
@@ -455,10 +488,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
+	host := normalizeHost(r.Host)
 	for _, rh := range s.routes {
 		if rh.route.Host != "" && !strings.EqualFold(rh.route.Host, host) {
 			continue
@@ -479,6 +509,19 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.NotFound(lw, r)
+}
+
+// normalizeHost reduces a config host or an incoming Host header to
+// the form used for matching: port stripped, IPv6 brackets removed,
+// and a trailing root dot dropped. Without this, "example.com:8080"
+// in the config, a request for "example.com." (the same name), or an
+// IPv6 Host without a port ("[::1]") would never match.
+func normalizeHost(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	return strings.TrimSuffix(host, ".")
 }
 
 // pathMatches reports whether prefix matches p on a path-segment
@@ -542,7 +585,7 @@ func fileHandler(root string, browse, hideDotfiles bool, urlPrefix string) http.
 				return
 			}
 			index := filepath.Join(full, "index.html")
-			if st, err := os.Stat(index); err == nil && !st.IsDir() {
+			if st, err := os.Stat(index); err == nil && st.Mode().IsRegular() {
 				serveFile(w, r, index, st)
 				return
 			}
@@ -551,6 +594,13 @@ func fileHandler(root string, browse, hideDotfiles bool, urlPrefix string) http.
 				return
 			}
 			serveListing(w, r, full, clean, hideDotfiles)
+			return
+		}
+		if !info.Mode().IsRegular() {
+			// FIFOs, devices and sockets are not files to serve:
+			// opening a FIFO blocks until a writer appears, so a
+			// single GET would hang the handler indefinitely.
+			http.NotFound(w, r)
 			return
 		}
 		serveFile(w, r, full, info)
