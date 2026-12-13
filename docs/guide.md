@@ -90,7 +90,9 @@ stripped; everything else is served from `/srv/www`.
 
 Flags override the config file where they overlap (`-listen`, `-root`,
 `-browse`, `-auth`). `-proxy` routes are added in front of config
-routes.
+routes. Positional arguments are rejected with an error, so
+`tiny-server myconfig.json` fails instead of silently serving the
+current directory (use `-config myconfig.json`).
 
 Stop the server with Ctrl-C, or send it `SIGTERM`; it shuts down
 gracefully, waiting up to 10 seconds for in-flight requests.
@@ -98,7 +100,8 @@ gracefully, waiting up to 10 seconds for in-flight requests.
 ## Config file
 
 The config file is JSON. Unknown fields are rejected, so typos fail
-loudly at startup instead of being silently ignored. See
+loudly at startup instead of being silently ignored; data after the
+JSON object is rejected too. See
 [config.example.json](../config.example.json) for a complete example.
 
 Top-level fields:
@@ -148,7 +151,7 @@ Route fields:
 | `strip_prefix`  | bool   | `false` | Remove the matched `path` prefix before handing the request to the handler. `/api/users` with path `/api/` becomes `/users`; an exact match becomes `/`. |
 | `preserve_host` | bool   | `true`  | Proxy routes: forward the incoming `Host` header. Set `false` to send the upstream's host instead. |
 | `redirect`      | string | —       | Redirect target. `{path}` is replaced with the request path, `{uri}` with path + query string. Makes this a redirect route. |
-| `status`        | int    | `302`   | Redirect status code, e.g. `301`, `307`, `308`. |
+| `status`        | int    | `302`   | Redirect status code, e.g. `301`, `307`, `308`. Must be 3xx; anything else is a startup error. |
 | `headers`       | object | —       | Response headers to set on every response from this route. |
 | `basic_auth`    | object | top-level `basic_auth` | Credentials for this route. |
 
@@ -159,6 +162,9 @@ if none match, the response is `404 Not Found`.
 
 ### File server routes
 
+- The document root must exist and be a directory at startup;
+  otherwise the server exits with an error instead of 404ing
+  every request.
 - Only `GET` and `HEAD` are allowed; other methods get `405`.
 - A directory request serves `index.html` inside it when present.
   Without one, it returns a directory listing if `browse` is on,
@@ -260,7 +266,8 @@ Or in the config, globally and/or per route. A route's own
 ```
 
 Fields: `username` and `password` (both required; an empty password
-is a startup error), and `realm` (the label
+is a startup error, and the username must not contain `:`), and
+`realm` (the label
 browsers show in the login prompt; default `Restricted`).
 
 Requests without valid credentials get `401 Unauthorized` with a

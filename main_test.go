@@ -212,6 +212,86 @@ func TestBasicAuthRequiresPassword(t *testing.T) {
 	}
 }
 
+// Config that can never work must fail at startup, not silently:
+// a non-3xx redirect status panics in WriteHeader (or serves a 200
+// browsers won't follow), a basic-auth username containing ':' can
+// never be presented by a client, and a route host with a port
+// never matches because incoming Host ports are stripped.
+func TestConfigValidation(t *testing.T) {
+	off := false
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, cfg := range []Config{
+		{AccessLog: &off, Routes: []Route{{Path: "/old/", Redirect: "/new", Status: 200}}},
+		{AccessLog: &off, Routes: []Route{{Path: "/old/", Redirect: "/new", Status: 9999}}},
+		{AccessLog: &off, Root: root, BasicAuth: &BasicAuth{Username: "a:b", Password: "pw"}},
+		{AccessLog: &off, Routes: []Route{{Host: "https://example.com", Path: "/", Root: root}}},
+	} {
+		if _, err := newServer(cfg); err == nil {
+			t.Errorf("newServer(%+v) succeeded, want error", cfg)
+		}
+	}
+
+	s := testServer(t, Config{Routes: []Route{
+		{Host: "example.com:8080", Path: "/", Root: root},
+		{Path: "/old/", Redirect: "/new", Status: 308},
+	}})
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.com:8080/", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("host with port in config: GET example.com:8080 = %d, want 200", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://other.example/old/page", nil))
+	if rec.Code != http.StatusPermanentRedirect {
+		t.Errorf("redirect status 308: GET /old/page = %d, want 308", rec.Code)
+	}
+}
+
+// Startup mistakes must fail loudly instead of serving the wrong
+// thing: a positional argument makes the flag package ignore every
+// flag after it (including -auth), trailing data after the JSON
+// config was silently dropped, and a nonexistent document root
+// started up and 404ed everything.
+func TestStartupValidation(t *testing.T) {
+	off := false
+	if _, err := newServer(Config{AccessLog: &off, Root: filepath.Join(t.TempDir(), "nope")}); err == nil {
+		t.Error("newServer with nonexistent root succeeded, want error")
+	}
+	fileRoot := filepath.Join(t.TempDir(), "file.txt")
+	if err := os.WriteFile(fileRoot, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newServer(Config{AccessLog: &off, Root: fileRoot}); err == nil {
+		t.Error("newServer with root that is a file succeeded, want error")
+	}
+
+	for _, args := range [][]string{
+		{"myconfig.json"},
+		{"myconfig.json", "-auth", "alice:pw"},
+		{"-listen", "127.0.0.1:0", "extra"},
+	} {
+		if err := run(args); err == nil {
+			t.Errorf("run(%q) succeeded, want error", args)
+		}
+	}
+
+	for _, contents := range []string{
+		"{\"listen\":\"127.0.0.1:0\"} {}",
+		"{\"listen\":\"127.0.0.1:0\"} GARBAGE",
+	} {
+		cfgPath := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(cfgPath, []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := run([]string{"-config", cfgPath}); err == nil {
+			t.Errorf("run(-config %q) succeeded, want error", contents)
+		}
+	}
+}
+
 func TestPathMatches(t *testing.T) {
 	for _, tc := range []struct {
 		prefix, path string

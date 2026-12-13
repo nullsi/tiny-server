@@ -120,6 +120,13 @@ func run(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		// The flag package stops parsing at the first positional
+		// argument, so without this check "tiny-server foo -auth
+		// alice:pw" would silently start unauthenticated on the
+		// defaults, ignoring every flag after "foo".
+		return fmt.Errorf("unexpected argument %q (tiny-server takes flags only)", fs.Arg(0))
+	}
 	if *showVersion {
 		fmt.Println("tiny-server", version)
 		return nil
@@ -141,6 +148,10 @@ func run(args []string) error {
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&cfg); err != nil {
 			return fmt.Errorf("parse %s: %w", path, err)
+		}
+		var extra any
+		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+			return fmt.Errorf("parse %s: unexpected data after the JSON config", path)
 		}
 		log.Printf("loaded config %s", path)
 	}
@@ -250,6 +261,16 @@ func newServer(cfg Config) (*server, error) {
 		if !strings.HasPrefix(r.Path, "/") {
 			r.Path = "/" + r.Path
 		}
+		if strings.Contains(r.Host, "://") {
+			return nil, fmt.Errorf("route %s: host %q must be a hostname, not a URL", r.Path, r.Host)
+		}
+		// Incoming Host values have their port stripped before
+		// matching (see ServeHTTP), so strip it here too: a config
+		// host of "example.com:8080" would otherwise never match.
+		if h, _, err := net.SplitHostPort(r.Host); err == nil {
+			r.Host = h
+		}
+		r.Host = strings.Trim(r.Host, "[]")
 		h, err := s.buildHandler(r)
 		if err != nil {
 			return nil, err
@@ -276,6 +297,9 @@ func (s *server) buildHandler(r Route) (http.Handler, error) {
 		if status == 0 {
 			status = http.StatusFound
 		}
+		if status < 300 || status > 399 {
+			return nil, fmt.Errorf("route %s: redirect status must be 3xx, got %d", r.Path, status)
+		}
 		target := r.Redirect
 		h = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			dest := strings.ReplaceAll(target, "{path}", req.URL.Path)
@@ -292,6 +316,16 @@ func (s *server) buildHandler(r Route) (http.Handler, error) {
 		root := r.Root
 		if root == "" {
 			root = s.cfg.Root
+		}
+		if root == "" {
+			root = "."
+		}
+		// A mistyped root would otherwise start up happily and
+		// 404 every request; fail at startup instead.
+		if info, err := os.Stat(root); err != nil {
+			return nil, fmt.Errorf("route %s: root %q: %w", r.Path, root, err)
+		} else if !info.IsDir() {
+			return nil, fmt.Errorf("route %s: root %q is not a directory", r.Path, root)
 		}
 		browse := boolOr(r.Browse, s.cfg.Browse)
 		hideDot := boolOr(s.cfg.HideDotfiles, true)
@@ -330,6 +364,11 @@ func (s *server) buildHandler(r Route) (http.Handler, error) {
 func (a *BasicAuth) validate() error {
 	if a.Username == "" {
 		return errors.New("basic_auth.username is required")
+	}
+	if strings.Contains(a.Username, ":") {
+		// Basic credentials are "username:password", so a username
+		// containing a colon can never be presented by a client.
+		return errors.New("basic_auth.username must not contain ':'")
 	}
 	if a.Password == "" {
 		return errors.New("basic_auth.password is required")
