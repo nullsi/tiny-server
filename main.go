@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -28,6 +29,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -44,6 +46,13 @@ type Config struct {
 	AccessLog    *bool      `json:"access_log"`
 	BasicAuth    *BasicAuth `json:"basic_auth"`
 	Routes       []Route    `json:"routes"`
+
+	// configPath is the file this config was loaded from, if any.
+	// File routes never serve it: it can hold passwords, and the
+	// natural layout (config.json in the working directory with
+	// the default root ".") would otherwise make it downloadable,
+	// handing out the very credentials basic_auth checks.
+	configPath string
 }
 
 // BasicAuth protects a route (or, at the top level, every route
@@ -169,6 +178,7 @@ func run(args []string) error {
 		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 			return fmt.Errorf("parse %s: unexpected data after the JSON config", path)
 		}
+		cfg.configPath = path
 		log.Printf("loaded config %s", path)
 	}
 	if *listen != "" {
@@ -275,7 +285,9 @@ func ensureDefaultFileRoute(cfg Config) Config {
 func parseProxyFlag(v string) (Route, error) {
 	i := strings.Index(v, "=")
 	if i < 0 {
-		return Route{}, fmt.Errorf("invalid -proxy %q, want /path/=http://host:port", v)
+		// Don't echo the value: a bare proxy URL here may carry
+		// a password in its userinfo.
+		return Route{}, fmt.Errorf("invalid -proxy, want /path/=http://host:port")
 	}
 	p, target := v[:i], v[i+1:]
 	if p == "" {
@@ -300,6 +312,9 @@ func newServer(cfg Config) (*server, error) {
 		if !strings.HasPrefix(r.Path, "/") {
 			r.Path = "/" + r.Path
 		}
+		// Route paths get the same normalization as request paths,
+		// so "/a/../b" in the config is the route it looks like.
+		r.Path = normalizeRequestPath(r.Path, runtime.GOOS == "windows")
 		if strings.Contains(r.Host, "://") {
 			return nil, fmt.Errorf("route %s: host %q must be a hostname, not a URL", r.Path, r.Host)
 		}
@@ -369,7 +384,7 @@ func (s *server) buildHandler(r Route) (http.Handler, error) {
 		if r.StripPrefix && r.Path != "/" {
 			prefix = strings.TrimSuffix(r.Path, "/")
 		}
-		h = fileHandler(root, browse, hideDot, prefix)
+		h = fileHandler(root, browse, hideDot, prefix, s.cfg.configPath)
 	}
 	if len(r.Headers) > 0 {
 		headers := r.Headers
@@ -442,17 +457,33 @@ func (a *BasicAuth) wrap(next http.Handler) http.Handler {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
-		next.ServeHTTP(w, r)
+		// The credentials were presented to tiny-server, not to
+		// the handler. Strip them so a proxy upstream does not
+		// receive (and possibly log) the password; upstream
+		// basic auth belongs in the proxy URL's userinfo, which
+		// the transport then sends instead. Routes without
+		// basic_auth pass Authorization through untouched, for
+		// upstreams that do their own authentication.
+		clone := r.Clone(r.Context())
+		clone.Header = r.Header.Clone()
+		clone.Header.Del("Authorization")
+		next.ServeHTTP(w, clone)
 	})
 }
 
 func newReverseProxy(r Route) (http.Handler, error) {
 	target, err := url.Parse(r.Proxy)
 	if err != nil {
-		return nil, fmt.Errorf("route %s: invalid proxy %q: %w", r.Path, r.Proxy, err)
+		// url.Error embeds the raw URL, password included;
+		// report only the underlying parse failure.
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err
+		}
+		return nil, fmt.Errorf("route %s: invalid proxy URL: %w", r.Path, err)
 	}
 	if (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
-		return nil, fmt.Errorf("route %s: proxy must be http(s)://host[:port], got %q", r.Path, r.Proxy)
+		return nil, fmt.Errorf("route %s: proxy must be http(s)://host[:port], got %q", r.Path, target.Redacted())
 	}
 	preserveHost := boolOr(r.PreserveHost, true)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -466,13 +497,28 @@ func newReverseProxy(r Route) (http.Handler, error) {
 		FlushInterval: -1, // stream responses (SSE, chunked) immediately
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
+			// SetURL does not copy userinfo, and the transport
+			// (unlike http.Client) does not turn URL userinfo
+			// into an Authorization header, so credentials in
+			// the proxy URL ("http://user:pw@host") would be
+			// silently ignored and the upstream would 401 every
+			// request. Send them explicitly, unless the client
+			// already sent an Authorization header of its own.
+			if target.User != nil && pr.Out.Header.Get("Authorization") == "" {
+				password, _ := target.User.Password()
+				cred := target.User.Username() + ":" + password
+				pr.Out.Header.Set("Authorization",
+					"Basic "+base64.StdEncoding.EncodeToString([]byte(cred)))
+			}
 			if preserveHost {
 				pr.Out.Host = pr.In.Host
 			}
 			pr.SetXForwarded()
 		},
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
-			log.Printf("proxy %s %s -> %s: %v", req.Method, req.URL.Path, target, err)
+			// Redacted: the target may carry a password in
+			// its userinfo, which must not land in the log.
+			log.Printf("proxy %s %s -> %s: %v", req.Method, req.URL.Path, target.Redacted(), err)
 			http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		},
 	}, nil
@@ -488,19 +534,33 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	host := normalizeHost(r.Host)
+	// Route matching must see the same path the handler will act
+	// on. The file handler cleans the path, so without this a
+	// request for "/./private/secret" or "/x/../private/secret"
+	// would skip a "/private/" route (and its basic_auth) yet
+	// still be served that file by a catch-all route.
+	req := r
+	if cleaned := normalizeRequestPath(r.URL.Path, runtime.GOOS == "windows"); cleaned != r.URL.Path {
+		clone := r.Clone(r.Context())
+		u := *r.URL
+		u.Path = cleaned
+		u.RawPath = ""
+		clone.URL = &u
+		req = clone
+	}
+
+	host := normalizeHost(req.Host)
 	for _, rh := range s.routes {
 		if rh.route.Host != "" && !strings.EqualFold(rh.route.Host, host) {
 			continue
 		}
-		if !pathMatches(rh.route.Path, r.URL.Path) {
+		if !pathMatchesFold(rh.route.Path, req.URL.Path, runtime.GOOS == "windows") {
 			continue
 		}
-		req := r
 		if rh.route.StripPrefix && rh.route.Path != "/" {
-			clone := r.Clone(context.WithValue(r.Context(), origPathKey{}, r.URL.Path))
-			u := *r.URL
-			u.Path = stripPrefix(rh.route.Path, r.URL.Path)
+			clone := req.Clone(context.WithValue(req.Context(), origPathKey{}, req.URL.Path))
+			u := *req.URL
+			u.Path = stripPrefix(rh.route.Path, req.URL.Path)
 			u.RawPath = ""
 			clone.URL = &u
 			req = clone
@@ -508,7 +568,35 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rh.handler.ServeHTTP(lw, req)
 		return
 	}
-	http.NotFound(lw, r)
+	http.NotFound(lw, req)
+}
+
+// normalizeRequestPath reduces a request (or route) path to the
+// canonical form used for matching and handling: "." and ".."
+// segments and duplicate slashes are resolved, preserving a
+// trailing slash. On Windows it also maps the spellings the
+// filesystem treats as equivalent — backslash separators and
+// trailing dots/spaces in a segment ("/private./secret" opens
+// private\secret) — so they cannot alias past a route either.
+func normalizeRequestPath(p string, windows bool) string {
+	if p == "" || p[0] != '/' {
+		return p // e.g. OPTIONS *
+	}
+	if windows {
+		p = strings.ReplaceAll(p, "\\", "/")
+		segs := strings.Split(p, "/")
+		for i, seg := range segs {
+			if seg != "." && seg != ".." {
+				segs[i] = strings.TrimRight(seg, ". ")
+			}
+		}
+		p = strings.Join(segs, "/")
+	}
+	cleaned := path.Clean(p)
+	if strings.HasSuffix(p, "/") && cleaned != "/" {
+		cleaned += "/"
+	}
+	return cleaned
 }
 
 // normalizeHost reduces a config host or an incoming Host header to
@@ -527,26 +615,61 @@ func normalizeHost(host string) string {
 // pathMatches reports whether prefix matches p on a path-segment
 // boundary: "/api" matches "/api" and "/api/x" but not "/apix".
 func pathMatches(prefix, p string) bool {
+	return pathMatchesFold(prefix, p, false)
+}
+
+// pathMatchesFold is pathMatches with optional case folding. On
+// Windows the filesystem is case-insensitive, so "/PRIVATE/secret"
+// is the same file as "/private/secret" and must match the same
+// route (including its basic_auth).
+func pathMatchesFold(prefix, p string, fold bool) bool {
 	if prefix == "/" {
 		return true
 	}
 	prefix = strings.TrimSuffix(prefix, "/")
+	if fold {
+		return strings.EqualFold(p, prefix) ||
+			(len(p) > len(prefix) && strings.EqualFold(p[:len(prefix)], prefix) && p[len(prefix)] == '/')
+	}
 	return p == prefix || strings.HasPrefix(p, prefix+"/")
 }
 
+// stripPrefix removes the route prefix's segments from p. It cuts
+// by segment count rather than by the prefix string, so a request
+// path that matched case-insensitively ("/API/things" for route
+// "/api") still strips to "/things".
 func stripPrefix(prefix, p string) string {
-	prefix = strings.TrimSuffix(prefix, "/")
-	rest := strings.TrimPrefix(p, prefix)
+	segments := strings.Count(strings.TrimSuffix(prefix, "/"), "/")
+	rest := p
+	for i := 0; i < segments; i++ {
+		idx := strings.Index(rest[1:], "/")
+		if idx < 0 {
+			return "/"
+		}
+		rest = rest[1+idx:]
+	}
 	if rest == "" {
 		return "/"
-	}
-	if !strings.HasPrefix(rest, "/") {
-		rest = "/" + rest
 	}
 	return rest
 }
 
-func fileHandler(root string, browse, hideDotfiles bool, urlPrefix string) http.Handler {
+// configFileInfo stats the loaded config file, if any, so file
+// routes can refuse to serve it. It is statted per request rather
+// than cached at startup, so replacing the config file does not
+// make the new file servable under the old file's identity.
+func configFileInfo(configPath string) os.FileInfo {
+	if configPath == "" {
+		return nil
+	}
+	info, err := os.Stat(configPath)
+	if err != nil {
+		return nil
+	}
+	return info
+}
+
+func fileHandler(root string, browse, hideDotfiles bool, urlPrefix, configPath string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -568,6 +691,14 @@ func fileHandler(root string, browse, hideDotfiles bool, urlPrefix string) http.
 			http.NotFound(w, r)
 			return
 		}
+		if cfgInfo := configFileInfo(configPath); cfgInfo != nil && os.SameFile(info, cfgInfo) {
+			// Never serve the config file itself, however it
+			// was reached: inside the root, through a symlink
+			// or hard link, or on a case-insensitive
+			// filesystem. SameFile covers all of those.
+			http.NotFound(w, r)
+			return
+		}
 		if info.IsDir() {
 			// Redirect /dir to /dir/ so relative links in index.html
 			// and in directory listings resolve inside the directory
@@ -586,14 +717,18 @@ func fileHandler(root string, browse, hideDotfiles bool, urlPrefix string) http.
 			}
 			index := filepath.Join(full, "index.html")
 			if st, err := os.Stat(index); err == nil && st.Mode().IsRegular() {
-				serveFile(w, r, index, st)
-				return
+				if cfgInfo := configFileInfo(configPath); cfgInfo == nil || !os.SameFile(st, cfgInfo) {
+					serveFile(w, r, index, st)
+					return
+				}
+				// index.html is (or links to) the config
+				// file: fall through to listing/404.
 			}
 			if !browse {
 				http.NotFound(w, r)
 				return
 			}
-			serveListing(w, r, full, clean, hideDotfiles)
+			serveListing(w, r, full, clean, hideDotfiles, configPath)
 			return
 		}
 		if !info.Mode().IsRegular() {
@@ -641,21 +776,28 @@ func serveFile(w http.ResponseWriter, r *http.Request, name string, info os.File
 	http.ServeContent(w, r, filepath.Base(name), info.ModTime(), f)
 }
 
-func serveListing(w http.ResponseWriter, r *http.Request, dir, urlPath string, hideDotfiles bool) {
+func serveListing(w http.ResponseWriter, r *http.Request, dir, urlPath string, hideDotfiles bool, configPath string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	if hideDotfiles {
-		visible := entries[:0]
-		for _, e := range entries {
-			if !strings.HasPrefix(e.Name(), ".") {
-				visible = append(visible, e)
+	cfgInfo := configFileInfo(configPath)
+	visible := entries[:0]
+	for _, e := range entries {
+		if hideDotfiles && strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		if cfgInfo != nil {
+			// Stat (not e.Info) so a symlink to the config
+			// file is hidden too, not just the file itself.
+			if info, err := os.Stat(filepath.Join(dir, e.Name())); err == nil && os.SameFile(info, cfgInfo) {
+				continue
 			}
 		}
-		entries = visible
+		visible = append(visible, e)
 	}
+	entries = visible
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].IsDir() != entries[j].IsDir() {
 			return entries[i].IsDir()

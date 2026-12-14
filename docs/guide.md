@@ -106,6 +106,13 @@ loudly at startup instead of being silently ignored; data after the
 JSON object is rejected too. See
 [config.example.json](../config.example.json) for a complete example.
 
+The config file itself is never served by a file route, even when it
+sits inside the document root (the natural layout with `config.json`
+in the working directory and the default root `.`), is reached
+through a symlink or hard link, or would appear in a directory
+listing — it can contain passwords, so it returns `404` like a
+dotfile.
+
 Top-level fields:
 
 | Field           | Type    | Default | Meaning |
@@ -162,6 +169,13 @@ and longer path prefixes before shorter ones, so route order in the
 file rarely matters. The first matching route handles the request;
 if none match, the response is `404 Not Found`.
 
+The request path is cleaned before matching — `.` and `..` segments
+and duplicate slashes are resolved — so `/./private/secret`,
+`/x/../private/secret`, and `/private/secret` all match the same
+route, including its `basic_auth`. On Windows, backslash separators,
+trailing dots/spaces in a segment, and letter case are likewise
+treated the way the Windows filesystem treats them.
+
 ### File server routes
 
 - The document root must exist and be a directory at startup;
@@ -188,6 +202,11 @@ if none match, the response is `404 Not Found`.
 - The upstream may be `http://` or `https://`, and may include a base
   path: `"proxy": "http://127.0.0.1:9000/base"` forwards `/x` to
   `/base/x`.
+- Basic auth for the upstream can be put in the proxy URL's userinfo:
+  `"proxy": "http://user:password@127.0.0.1:9000"` sends those
+  credentials to the upstream (unless the client sent its own
+  `Authorization` header to a route without `basic_auth`). The
+  password is redacted from error messages and logs.
 - `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto` are
   set for the upstream.
 - Responses are streamed without buffering, so server-sent events,
@@ -277,6 +296,14 @@ browsers show in the login prompt; default `Restricted`).
 Requests without valid credentials get `401 Unauthorized` with a
 `WWW-Authenticate: Basic` challenge. Username and password are
 compared in constant time.
+
+Credentials checked by tiny-server are not forwarded to a proxy
+upstream — they were presented to tiny-server, and the upstream
+should not receive (or log) the password. If the upstream needs its
+own basic auth, put it in the proxy URL's userinfo instead (see
+[Reverse proxy routes](#reverse-proxy-routes)). A route without
+`basic_auth` passes the client's `Authorization` header through
+untouched, for upstreams that authenticate clients themselves.
 
 ### Keeping the password out of the config
 
@@ -400,6 +427,12 @@ with your preferred service wrapper.
   them only where that is acceptable.
 - Dotfiles are hidden by default; turning `hide_dotfiles` off can
   expose files like `.env` or `.git/` inside the document root.
+- Per-route `basic_auth` applies to the cleaned request path, so
+  dot-segment spellings of a protected path cannot slip past it
+  to a catch-all route.
+- The config file is never served, even from inside the document
+  root, and credentials checked by `basic_auth` are not forwarded
+  to proxy upstreams.
 - Symlinks inside the document root are followed, even to targets
   outside it.
 - Keep config files containing passwords readable only by the user

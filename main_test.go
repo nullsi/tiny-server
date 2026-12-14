@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"flag"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -411,5 +413,243 @@ func TestServeWaitsForInFlight(t *testing.T) {
 	}
 	if err := <-serveErr; err != nil {
 		t.Errorf("serve = %v, want nil", err)
+	}
+}
+
+// Route matching must use the cleaned path: "/./private/secret"
+// and "/x/../private/secret" name the same file as
+// "/private/secret", so they must hit the "/private/" route and
+// its basic_auth instead of falling through to a catch-all file
+// route that serves the file unauthenticated.
+func TestDotSegmentAuthBypass(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "private"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "public"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "private", "secret.txt"), []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "public", "index.html"), []byte("public"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := testServer(t, Config{Routes: []Route{
+		{Path: "/private/", Root: root, BasicAuth: &BasicAuth{Username: "alice", Password: "pw"}},
+		{Path: "/", Root: root},
+	}})
+
+	for _, p := range []string{
+		"/private/secret.txt",
+		"/./private/secret.txt",
+		"//private/secret.txt",
+		"/public/../private/secret.txt",
+		"/%2e/private/secret.txt",
+	} {
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("GET %s without credentials = %d %q, want 401", p, rec.Code, rec.Body.String())
+		}
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.SetBasicAuth("alice", "pw")
+		rec = httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.String() != "secret" {
+			t.Errorf("GET %s with credentials = %d %q, want 200 secret", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Cleaning must not break ordinary paths: a trailing slash
+	// stays (no redirect loop), and a directory without one
+	// still redirects to the slash form.
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/public/", http.StatusOK},
+		{"/./public/", http.StatusOK},
+		{"/public", http.StatusMovedPermanently},
+	} {
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != tc.want {
+			t.Errorf("GET %s = %d, want %d", tc.path, rec.Code, tc.want)
+		}
+	}
+}
+
+func TestNormalizeRequestPath(t *testing.T) {
+	for _, tc := range []struct {
+		path    string
+		windows bool
+		want    string
+	}{
+		{"/a/b", false, "/a/b"},
+		{"/a/b/", false, "/a/b/"},
+		{"/", false, "/"},
+		{"/./a", false, "/a"},
+		{"//a//b", false, "/a/b"},
+		{"/x/../a", false, "/a"},
+		{"/a/./", false, "/a/"},
+		{"*", false, "*"},
+		{`/private\secret.txt`, false, `/private\secret.txt`},
+		{`/private\secret.txt`, true, "/private/secret.txt"},
+		{"/private./secret.txt", true, "/private/secret.txt"},
+		{"/private /secret.txt", true, "/private/secret.txt"},
+		{"/.env.", true, "/.env"},
+		{"/a/../b", true, "/b"},
+	} {
+		if got := normalizeRequestPath(tc.path, tc.windows); got != tc.want {
+			t.Errorf("normalizeRequestPath(%q, %v) = %q, want %q", tc.path, tc.windows, got, tc.want)
+		}
+	}
+
+	// On Windows, route matching folds case like the filesystem.
+	if !pathMatchesFold("/private", "/PRIVATE/secret.txt", true) {
+		t.Error("pathMatchesFold(/private, /PRIVATE/secret.txt, true) = false, want true")
+	}
+	if pathMatchesFold("/private", "/PRIVATEX/secret.txt", true) {
+		t.Error("pathMatchesFold(/private, /PRIVATEX/secret.txt, true) = true, want false")
+	}
+	if got := stripPrefix("/api", "/API/things"); got != "/things" {
+		t.Errorf("stripPrefix(/api, /API/things) = %q, want /things", got)
+	}
+}
+
+// The config file can hold passwords, and the natural layout
+// (config.json in the working directory, default root ".") puts
+// it inside the document root. File routes must never serve it —
+// directly, through a symlink, or in a directory listing — or
+// basic_auth's credentials are downloadable without any auth.
+func TestConfigFileNotServed(t *testing.T) {
+	root := t.TempDir()
+	cfgPath := filepath.Join(root, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"basic_auth":{"username":"bob","password":"hunter2"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "hello.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linked := os.Symlink(cfgPath, filepath.Join(root, "link.json")) == nil
+
+	s := testServer(t, Config{Root: root, Browse: true, configPath: cfgPath})
+	for _, p := range []string{"/config.json", "/hello.txt"} {
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		want := http.StatusOK
+		if p == "/config.json" {
+			want = http.StatusNotFound
+		}
+		if rec.Code != want {
+			t.Errorf("GET %s = %d, want %d", p, rec.Code, want)
+		}
+		if strings.Contains(rec.Body.String(), "hunter2") {
+			t.Errorf("GET %s leaked the config contents", p)
+		}
+	}
+	if linked {
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/link.json", nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET /link.json (symlink to config) = %d, want 404", rec.Code)
+		}
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / (listing) = %d, want 200", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "config.json") || strings.Contains(rec.Body.String(), "link.json") {
+		t.Errorf("listing names the config file: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "hello.txt") {
+		t.Errorf("listing missing hello.txt: %s", rec.Body.String())
+	}
+
+	// A config outside the root, linked into it, is protected too.
+	outside := filepath.Join(t.TempDir(), "elsewhere.json")
+	if err := os.WriteFile(outside, []byte(`{"basic_auth":{"username":"bob","password":"hunter2"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root2 := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root2, "settings.json")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	s = testServer(t, Config{Root: root2, configPath: outside})
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/settings.json", nil))
+	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "hunter2") {
+		t.Errorf("GET /settings.json (symlink to outside config) = %d %q, want 404", rec.Code, rec.Body.String())
+	}
+}
+
+// Credentials checked by tiny-server's basic_auth belong to
+// tiny-server: they must not be forwarded to a proxy upstream,
+// which would receive (and may log) the password. Upstream basic
+// auth set via the proxy URL's userinfo is sent instead, and a
+// route without basic_auth passes Authorization through for
+// upstreams that authenticate clients themselves.
+func TestBasicAuthNotForwardedToProxy(t *testing.T) {
+	var seen string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	withUserinfo := strings.Replace(upstream.URL, "http://", "http://svc:upstreampw@", 1)
+
+	s := testServer(t, Config{Routes: []Route{
+		{Path: "/admin/", Proxy: upstream.URL, StripPrefix: true,
+			BasicAuth: &BasicAuth{Username: "bob", Password: "hunter2"}},
+		{Path: "/svc/", Proxy: withUserinfo, StripPrefix: true,
+			BasicAuth: &BasicAuth{Username: "bob", Password: "hunter2"}},
+		{Path: "/open/", Proxy: upstream.URL, StripPrefix: true},
+	}})
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/", nil)
+	req.SetBasicAuth("bob", "hunter2")
+	s.ServeHTTP(httptest.NewRecorder(), req)
+	if seen != "" {
+		t.Errorf("upstream saw tiny-server credentials %q, want none", seen)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/svc/", nil)
+	req.SetBasicAuth("bob", "hunter2")
+	s.ServeHTTP(httptest.NewRecorder(), req)
+	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("svc:upstreampw"))
+	if seen != want {
+		t.Errorf("upstream Authorization = %q, want proxy-URL userinfo %q", seen, want)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/open/", nil)
+	req.SetBasicAuth("carol", "for-the-upstream")
+	s.ServeHTTP(httptest.NewRecorder(), req)
+	want = "Basic " + base64.StdEncoding.EncodeToString([]byte("carol:for-the-upstream"))
+	if seen != want {
+		t.Errorf("no-auth route: upstream Authorization = %q, want passthrough %q", seen, want)
+	}
+}
+
+// A proxy URL may carry a password in its userinfo; startup
+// errors must not echo it.
+func TestProxyErrorRedactsPassword(t *testing.T) {
+	for _, proxy := range []string{
+		"ftp://svc:s3cretpw@127.0.0.1:9000", // wrong scheme
+		"http://svc:s3cretpw@exa mple.com",  // unparseable
+	} {
+		_, err := newServer(Config{Routes: []Route{{Path: "/api/", Proxy: proxy}}})
+		if err == nil {
+			t.Errorf("proxy %q: newServer succeeded, want error", proxy)
+			continue
+		}
+		if strings.Contains(err.Error(), "s3cretpw") {
+			t.Errorf("proxy %q: error leaks the password: %v", proxy, err)
+		}
+	}
+	if _, err := parseProxyFlag("http://svc:s3cretpw@127.0.0.1:9000"); err == nil ||
+		strings.Contains(err.Error(), "s3cretpw") {
+		t.Errorf("parseProxyFlag without path: err = %v, want redacted error", err)
 	}
 }
