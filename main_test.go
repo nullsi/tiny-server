@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"flag"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -651,5 +653,70 @@ func TestProxyErrorRedactsPassword(t *testing.T) {
 	if _, err := parseProxyFlag("http://svc:s3cretpw@127.0.0.1:9000"); err == nil ||
 		strings.Contains(err.Error(), "s3cretpw") {
 		t.Errorf("parseProxyFlag without path: err = %v, want redacted error", err)
+	}
+}
+
+// Config that can never take effect must fail at startup instead of
+// silently doing nothing (or something else): a wildcard host never
+// matches, an invalid header name is dropped when the response is
+// written, a CR/LF in a header value is mangled to spaces, header
+// names differing only in case race, a proxy URL fragment is never
+// sent upstream, and "-proxy /api/=" used to become a file route
+// serving the document root under /api/.
+func TestDeadConfigRejected(t *testing.T) {
+	off := false
+	root := t.TempDir()
+	for _, cfg := range []Config{
+		{AccessLog: &off, Routes: []Route{{Host: "*.example.com", Path: "/", Root: root}}},
+		{AccessLog: &off, Routes: []Route{{Host: "example.com:abc", Path: "/", Root: root}}},
+		{AccessLog: &off, Routes: []Route{{Host: "example.com:99999", Path: "/", Root: root}}},
+		{AccessLog: &off, Routes: []Route{{Host: "user@example.com", Path: "/", Root: root}}},
+		{AccessLog: &off, Routes: []Route{{Host: "example..com", Path: "/", Root: root}}},
+		{AccessLog: &off, Routes: []Route{{Path: "/", Root: root, Headers: map[string]string{"X-Bad Header": "v"}}}},
+		{AccessLog: &off, Routes: []Route{{Path: "/", Root: root, Headers: map[string]string{"X-Inject": "a\r\nX-Evil: 1"}}}},
+		{AccessLog: &off, Routes: []Route{{Path: "/", Root: root, Headers: map[string]string{"X-Foo": "1", "x-foo": "2"}}}},
+		{AccessLog: &off, Routes: []Route{{Path: "/api/", Proxy: "http://127.0.0.1:9000/base#s3cretfrag"}}},
+	} {
+		_, err := newServer(cfg)
+		if err == nil {
+			t.Errorf("newServer(%+v) succeeded, want error", cfg.Routes[0])
+		} else if strings.Contains(err.Error(), "s3cretfrag") {
+			t.Errorf("newServer(%+v): error echoes the fragment: %v", cfg.Routes[0], err)
+		}
+	}
+	for _, v := range []string{"/api/=", "="} {
+		if _, err := parseProxyFlag(v); err == nil {
+			t.Errorf("parseProxyFlag(%q) succeeded, want error", v)
+		}
+	}
+	// Equivalent-but-valid spellings must still be accepted.
+	testServer(t, Config{Routes: []Route{
+		{Host: "my_host.local:8080", Path: "/", Root: root,
+			Headers: map[string]string{"X-Frame-Options": "DENY"}},
+		{Host: "[::1]", Path: "/v6/", Root: root},
+	}})
+}
+
+// The proxy error log must not let a client forge log lines: the
+// request path is decoded, so /api/foo%0aFAKE used to write a
+// newline and a fake entry into the log.
+func TestProxyErrorLogInjection(t *testing.T) {
+	s := testServer(t, Config{Routes: []Route{
+		{Path: "/api/", Proxy: "http://127.0.0.1:1", StripPrefix: true},
+	}})
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+		"http://example.com/api/foo%0aFAKELOG-injected", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("GET /api/foo%%0aFAKELOG-injected = %d, want 502", rec.Code)
+	}
+	if strings.Contains(buf.String(), "\nFAKELOG") {
+		t.Errorf("proxy error log contains a forged line:\n%s", buf.String())
+	}
+	if !strings.Contains(buf.String(), "%0AFAKELOG-injected") {
+		t.Errorf("proxy error log missing escaped path:\n%s", buf.String())
 	}
 }

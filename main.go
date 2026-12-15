@@ -31,6 +31,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -290,6 +291,11 @@ func parseProxyFlag(v string) (Route, error) {
 		return Route{}, fmt.Errorf("invalid -proxy, want /path/=http://host:port")
 	}
 	p, target := v[:i], v[i+1:]
+	if target == "" {
+		// An empty target would make this a file route, silently
+		// serving the document root under the proxy prefix.
+		return Route{}, fmt.Errorf("invalid -proxy, want /path/=http://host:port")
+	}
 	if p == "" {
 		p = "/"
 	}
@@ -315,8 +321,8 @@ func newServer(cfg Config) (*server, error) {
 		// Route paths get the same normalization as request paths,
 		// so "/a/../b" in the config is the route it looks like.
 		r.Path = normalizeRequestPath(r.Path, runtime.GOOS == "windows")
-		if strings.Contains(r.Host, "://") {
-			return nil, fmt.Errorf("route %s: host %q must be a hostname, not a URL", r.Path, r.Host)
+		if err := validateRouteHost(r.Host); err != nil {
+			return nil, fmt.Errorf("route %s: %w", r.Path, err)
 		}
 		r.Host = normalizeHost(r.Host)
 		h, err := s.buildHandler(r)
@@ -387,6 +393,9 @@ func (s *server) buildHandler(r Route) (http.Handler, error) {
 		h = fileHandler(root, browse, hideDot, prefix, s.cfg.configPath)
 	}
 	if len(r.Headers) > 0 {
+		if err := validateHeaders(r.Headers); err != nil {
+			return nil, fmt.Errorf("route %s: %w", r.Path, err)
+		}
 		headers := r.Headers
 		next := h
 		h = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -485,6 +494,12 @@ func newReverseProxy(r Route) (http.Handler, error) {
 	if (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
 		return nil, fmt.Errorf("route %s: proxy must be http(s)://host[:port], got %q", r.Path, target.Redacted())
 	}
+	if target.Fragment != "" {
+		// A fragment is never sent to an upstream, so one in the
+		// proxy URL is a config mistake that would be silently
+		// dropped. Don't echo it: it may carry a token.
+		return nil, fmt.Errorf("route %s: proxy URL must not contain a #fragment", r.Path)
+	}
 	preserveHost := boolOr(r.PreserveHost, true)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DialContext = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
@@ -518,7 +533,12 @@ func newReverseProxy(r Route) (http.Handler, error) {
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 			// Redacted: the target may carry a password in
 			// its userinfo, which must not land in the log.
-			log.Printf("proxy %s %s -> %s: %v", req.Method, req.URL.Path, target.Redacted(), err)
+			// The path is logged escaped: req.URL.Path is
+			// decoded, so a request for /api/foo%0aFAKE would
+			// otherwise forge a second log line.
+			log.Printf("proxy %s %s -> %s: %s", req.Method, req.URL.EscapedPath(),
+				target.Redacted(),
+				strings.NewReplacer("\r", `\r`, "\n", `\n`).Replace(err.Error()))
 			http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		},
 	}, nil
@@ -610,6 +630,85 @@ func normalizeHost(host string) string {
 	}
 	host = strings.Trim(host, "[]")
 	return strings.TrimSuffix(host, ".")
+}
+
+// validateRouteHost rejects a config host that can never match an
+// incoming Host header — a URL, a wildcard ("*.example.com" is not
+// supported), a non-numeric port, or characters a Host header cannot
+// carry. Without this the route is silently dead and every request
+// for it 404s (or falls through to a catch-all route) with no hint
+// that the config is wrong.
+func validateRouteHost(host string) error {
+	if host == "" {
+		return nil
+	}
+	if strings.Contains(host, "://") {
+		return fmt.Errorf("host %q must be a hostname, not a URL", host)
+	}
+	h := host
+	if split, port, err := net.SplitHostPort(host); err == nil {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("host %q: port must be a number from 1 to 65535", host)
+		}
+		h = split
+	}
+	h = strings.TrimSuffix(strings.Trim(h, "[]"), ".")
+	if h == "" {
+		return fmt.Errorf("host %q is not a hostname", host)
+	}
+	if net.ParseIP(h) != nil {
+		return nil
+	}
+	if strings.Contains(h, ":") {
+		return fmt.Errorf("host %q is not a valid IP address", host)
+	}
+	for _, label := range strings.Split(h, ".") {
+		if label == "" {
+			return fmt.Errorf("host %q is not a hostname", host)
+		}
+		for _, c := range label {
+			if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' || c == '-' || c == '_' {
+				continue
+			}
+			return fmt.Errorf("host %q: wildcards are not supported, and a hostname may only contain letters, digits, '-' and '_'", host)
+		}
+	}
+	return nil
+}
+
+// validateHeaders rejects response headers Go would silently drop
+// or mangle when writing the response: an invalid name (with a
+// space, say) never reaches the client, a CR/LF in the value is
+// rewritten to spaces, and two names differing only in case race
+// each other because header names are case-insensitive and map
+// iteration order is random.
+func validateHeaders(headers map[string]string) error {
+	names := make([]string, 0, len(headers))
+	for name := range headers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	seen := make(map[string]string, len(headers))
+	for _, name := range names {
+		if name == "" || strings.IndexFunc(name, func(c rune) bool {
+			return !strings.ContainsRune("!#$%&'*+-.^_`|~", c) &&
+				!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9')
+		}) >= 0 {
+			return fmt.Errorf("invalid header name %q", name)
+		}
+		if prev, ok := seen[strings.ToLower(name)]; ok {
+			return fmt.Errorf("headers %q and %q are the same header (names are case-insensitive)", prev, name)
+		}
+		seen[strings.ToLower(name)] = name
+		for i := 0; i < len(headers[name]); i++ {
+			if b := headers[name][i]; b != '\t' && (b < 0x20 || b == 0x7f) {
+				return fmt.Errorf("header %q: value contains control characters", name)
+			}
+		}
+	}
+	return nil
 }
 
 // pathMatches reports whether prefix matches p on a path-segment
