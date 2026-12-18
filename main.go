@@ -78,6 +78,13 @@ type Route struct {
 	Status       int               `json:"status"`
 	Headers      map[string]string `json:"headers"`
 	BasicAuth    *BasicAuth        `json:"basic_auth"`
+
+	// fromFlag marks a route built from a -proxy flag. Flag routes
+	// take precedence over config routes, so a flag route may
+	// shadow a config route for the same host and path; two config
+	// routes (or two flag routes) for the same host and path are a
+	// startup error, since one of them could never be reached.
+	fromFlag bool
 }
 
 // flagWasSet reports whether the named flag was given explicitly,
@@ -302,7 +309,7 @@ func parseProxyFlag(v string) (Route, error) {
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	return Route{Path: p, Proxy: target, StripPrefix: p != "/"}, nil
+	return Route{Path: p, Proxy: target, StripPrefix: p != "/", fromFlag: true}, nil
 }
 
 func newServer(cfg Config) (*server, error) {
@@ -311,6 +318,7 @@ func newServer(cfg Config) (*server, error) {
 	if len(routes) == 0 {
 		routes = []Route{{Path: "/", Root: cfg.Root}}
 	}
+	seen := make(map[string]Route, len(routes))
 	for _, r := range routes {
 		if r.Path == "" {
 			r.Path = "/"
@@ -325,6 +333,26 @@ func newServer(cfg Config) (*server, error) {
 			return nil, fmt.Errorf("route %s: %w", r.Path, err)
 		}
 		r.Host = normalizeHost(r.Host)
+		// "/admin" and "/admin/" match exactly the same requests,
+		// as do host spellings that normalize alike. Two such
+		// routes means one is dead — and if the dead one is the
+		// one carrying basic_auth, the live one serves the same
+		// paths unauthenticated. Reject the ambiguity instead of
+		// picking a winner by file order. A -proxy flag route is
+		// the one exception: it deliberately shadows the config
+		// route it duplicates, so that route is dropped.
+		keyPath := strings.TrimSuffix(r.Path, "/")
+		if runtime.GOOS == "windows" {
+			keyPath = strings.ToLower(keyPath)
+		}
+		key := strings.ToLower(r.Host) + "\x00" + keyPath
+		if prev, dup := seen[key]; dup {
+			if prev.fromFlag && !r.fromFlag {
+				continue
+			}
+			return nil, fmt.Errorf("route %s: duplicate route for the same host and path; only one of them could ever match", r.Path)
+		}
+		seen[key] = r
 		h, err := s.buildHandler(r)
 		if err != nil {
 			return nil, err
@@ -344,6 +372,35 @@ func newServer(cfg Config) (*server, error) {
 }
 
 func (s *server) buildHandler(r Route) (http.Handler, error) {
+	// A field that does not apply to the route's kind would be
+	// silently ignored — a proxy route with a root, a file route
+	// with a redirect status, both proxy and redirect set — so
+	// the config would say one thing and the server do another.
+	// Reject those combinations at startup.
+	kind := "file"
+	switch {
+	case r.Redirect != "" && r.Proxy != "":
+		return nil, fmt.Errorf("route %s: set only one of proxy and redirect", r.Path)
+	case r.Redirect != "":
+		kind = "redirect"
+	case r.Proxy != "":
+		kind = "proxy"
+	}
+	for _, f := range []struct {
+		set   bool
+		name  string
+		kinds string // route kinds the field applies to
+	}{
+		{r.Root != "", "root", "file"},
+		{r.Browse != nil, "browse", "file"},
+		{r.PreserveHost != nil, "preserve_host", "proxy"},
+		{r.Status != 0, "status", "redirect"},
+	} {
+		if f.set && f.kinds != kind {
+			return nil, fmt.Errorf("route %s: %s only applies to %s routes, this is a %s route", r.Path, f.name, f.kinds, kind)
+		}
+	}
+
 	var h http.Handler
 	switch {
 	case r.Redirect != "":
@@ -351,8 +408,15 @@ func (s *server) buildHandler(r Route) (http.Handler, error) {
 		if status == 0 {
 			status = http.StatusFound
 		}
-		if status < 300 || status > 399 {
-			return nil, fmt.Errorf("route %s: redirect status must be 3xx, got %d", r.Path, status)
+		switch status {
+		case http.StatusMovedPermanently, http.StatusFound,
+			http.StatusSeeOther, http.StatusTemporaryRedirect,
+			http.StatusPermanentRedirect:
+		default:
+			// Other 3xx codes do not send the client to the
+			// target: 304 means "your cached copy is current"
+			// and the Location is ignored, 305/306 are dead.
+			return nil, fmt.Errorf("route %s: redirect status must be 301, 302, 303, 307 or 308, got %d", r.Path, status)
 		}
 		target := r.Redirect
 		h = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -392,19 +456,6 @@ func (s *server) buildHandler(r Route) (http.Handler, error) {
 		}
 		h = fileHandler(root, browse, hideDot, prefix, s.cfg.configPath)
 	}
-	if len(r.Headers) > 0 {
-		if err := validateHeaders(r.Headers); err != nil {
-			return nil, fmt.Errorf("route %s: %w", r.Path, err)
-		}
-		headers := r.Headers
-		next := h
-		h = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			for k, v := range headers {
-				w.Header().Set(k, v)
-			}
-			next.ServeHTTP(w, req)
-		})
-	}
 	auth := r.BasicAuth
 	if auth == nil {
 		auth = s.cfg.BasicAuth
@@ -415,8 +466,88 @@ func (s *server) buildHandler(r Route) (http.Handler, error) {
 		}
 		h = auth.wrap(h)
 	}
+	if len(r.Headers) > 0 {
+		if err := validateHeaders(r.Headers); err != nil {
+			return nil, fmt.Errorf("route %s: %w", r.Path, err)
+		}
+		// Headers wrap auth, not the other way round, so a 401
+		// carries them too; and they are applied when the
+		// response header is written (see headerWriter), so they
+		// replace a same-named header from a proxy upstream
+		// instead of being sent alongside it.
+		headers := r.Headers
+		next := h
+		h = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			next.ServeHTTP(&headerWriter{ResponseWriter: w, headers: headers}, req)
+		})
+	}
 	return h, nil
 }
+
+// headerWriter applies a route's custom headers at the moment the
+// response header is written. Setting them before the handler runs
+// is not enough: a reverse proxy copies the upstream's headers in
+// alongside them (a route Cache-Control: no-store and an upstream
+// Cache-Control: public would both be sent), and a directory
+// listing overwrites Content-Type. Applying them last, with Set,
+// makes the configured value the one the client sees.
+type headerWriter struct {
+	http.ResponseWriter
+	headers     map[string]string
+	wroteHeader bool
+}
+
+func (w *headerWriter) apply() {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	for k, v := range w.headers {
+		w.Header().Set(k, v)
+	}
+}
+
+func (w *headerWriter) WriteHeader(status int) {
+	w.apply()
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *headerWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *headerWriter) Flush() {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *headerWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	// A websocket upgrade writes its 101 response from the header
+	// map after hijacking, so apply the headers before handing
+	// the connection over.
+	w.apply()
+	h, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("hijacking not supported")
+	}
+	return h.Hijack()
+}
+
+func (w *headerWriter) Push(target string, opts *http.PushOptions) error {
+	if p, ok := w.ResponseWriter.(http.Pusher); ok {
+		return p.Push(target, opts)
+	}
+	return http.ErrNotSupported
+}
+
+func (w *headerWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (a *BasicAuth) validate() error {
 	if a.Username == "" {

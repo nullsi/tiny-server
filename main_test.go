@@ -720,3 +720,107 @@ func TestProxyErrorLogInjection(t *testing.T) {
 		t.Errorf("proxy error log missing escaped path:\n%s", buf.String())
 	}
 }
+
+// A route that can never be reached, or a field that does not apply
+// to the route's kind, must be a startup error: a second "/admin"
+// route carrying basic_auth used to be silently dead behind a public
+// "/admin/" route, a proxy route's root/browse/status were ignored,
+// and a redirect status of 304 sent a Location clients ignore.
+func TestAmbiguousConfigRejected(t *testing.T) {
+	off := false
+	on := true
+	root := t.TempDir()
+	auth := &BasicAuth{Username: "a", Password: "p"}
+	for _, cfg := range []Config{
+		{AccessLog: &off, Routes: []Route{
+			{Path: "/admin/", Root: root},
+			{Path: "/admin", Root: root, BasicAuth: auth},
+		}},
+		{AccessLog: &off, Routes: []Route{
+			{Host: "Example.com", Path: "/", Root: root},
+			{Host: "example.com.", Path: "/", Root: root},
+		}},
+		{AccessLog: &off, Routes: []Route{
+			{Path: "/old/", Redirect: "/new", Proxy: "http://127.0.0.1:9000"},
+		}},
+		{AccessLog: &off, Routes: []Route{
+			{Path: "/api/", Proxy: "http://127.0.0.1:9000", Root: root},
+		}},
+		{AccessLog: &off, Routes: []Route{
+			{Path: "/api/", Proxy: "http://127.0.0.1:9000", Browse: &on},
+		}},
+		{AccessLog: &off, Routes: []Route{
+			{Path: "/", Root: root, Status: 301},
+		}},
+		{AccessLog: &off, Routes: []Route{
+			{Path: "/", Root: root, PreserveHost: &on},
+		}},
+		{AccessLog: &off, Routes: []Route{
+			{Path: "/old/", Redirect: "/new", Status: 304},
+		}},
+		{AccessLog: &off, Routes: []Route{
+			{Path: "/old/", Redirect: "/new", Status: 305},
+		}},
+	} {
+		if _, err := newServer(cfg); err == nil {
+			t.Errorf("newServer(%+v) succeeded, want error", cfg.Routes)
+		}
+	}
+	// A -proxy flag route still shadows the config route it
+	// duplicates, as documented; that config route is dropped.
+	flagRoute, err := parseProxyFlag("/api/=http://127.0.0.1:9000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := testServer(t, Config{Routes: []Route{
+		flagRoute,
+		{Path: "/api/", Root: root, BasicAuth: auth},
+	}})
+	if len(s.routes) != 1 || s.routes[0].route.Proxy == "" {
+		t.Errorf("flag route shadowing: routes = %+v, want only the proxy route", s.routes)
+	}
+	// The same path on different hosts is not a duplicate.
+	testServer(t, Config{Routes: []Route{
+		{Host: "a.example.com", Path: "/", Root: root},
+		{Host: "b.example.com", Path: "/", Root: root},
+		{Path: "/", Root: root},
+	}})
+}
+
+// Custom headers belong on every response from the route: a 401
+// used to miss them, and a proxy upstream's same-named header used
+// to be sent alongside the configured one instead of replaced by it.
+func TestRouteHeadersOnEveryResponse(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "hello.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := testServer(t, Config{Routes: []Route{
+		{Path: "/", Root: root,
+			Headers:   map[string]string{"X-Frame-Options": "DENY"},
+			BasicAuth: &BasicAuth{Username: "a", Password: "p"}},
+	}})
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.com/hello.txt", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET without credentials = %d, want 401", rec.Code)
+	}
+	if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Errorf("401 X-Frame-Options = %q, want DENY", got)
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public")
+		w.Write([]byte("up"))
+	}))
+	defer upstream.Close()
+	s = testServer(t, Config{Routes: []Route{
+		{Path: "/api/", Proxy: upstream.URL,
+			Headers: map[string]string{"Cache-Control": "no-store"}},
+	}})
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.com/api/x", nil))
+	if got := rec.Header().Values("Cache-Control"); len(got) != 1 || got[0] != "no-store" {
+		t.Errorf("proxy Cache-Control = %q, want [no-store] only", got)
+	}
+}
