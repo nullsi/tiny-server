@@ -166,8 +166,9 @@ Route fields:
 | `headers`       | object | —       | Response headers to set on every response from this route. |
 | `basic_auth`    | object | top-level `basic_auth` | Credentials for this route. |
 
-Matching order: host-specific routes are tried before generic ones,
-and longer path prefixes before shorter ones, so route order in the
+Matching order: longer path prefixes are tried before shorter ones,
+and host-specific routes before generic ones at the same path, so
+route order in the
 file rarely matters. The first matching route handles the request;
 if none match, the response is `404 Not Found`. Two routes for the
 same host and path (`/admin` and `/admin/` count as the same) are a
@@ -219,7 +220,11 @@ treated the way the Windows filesystem treats them.
   chunked responses, and large downloads pass through as they arrive.
   WebSocket upgrades are supported.
 - A `#fragment` in the proxy URL is a startup error: fragments are
-  never sent to an upstream, so one there is a config mistake.
+  never sent to an upstream, so one there is a config mistake. A
+  `?query` is likewise a startup error, so credentials in it cannot
+  leak into error logs.
+- `HTTP_PROXY`/`HTTPS_PROXY` in the environment are ignored: the
+  configured upstream is always dialed directly.
 - If the upstream cannot be reached, the client gets
   `502 Bad Gateway` and the error is logged.
 - Dial and TLS handshake timeouts are 10 seconds. There is no response
@@ -240,7 +245,10 @@ the prefix should not be carried over:
 ```
 
 `GET /old/page?x=1` redirects to `https://example.com/page`. Use
-`{uri}` instead of `{path}` to keep the query string.
+`{uri}` instead of `{path}` to keep the query string. The substituted
+path stays percent-escaped, so a request for `/old/page%3Fadmin=1`
+cannot inject a query into the target. A target containing spaces or
+an unknown placeholder like `{paths}` is a startup error.
 
 ### Custom headers
 
@@ -261,7 +269,9 @@ replace a same-named header from a proxy upstream rather than being
 sent alongside it. An invalid header name, a
 value containing control characters, or two names that differ only in
 case is a startup error, rather than being silently dropped or
-mangled when the response is written.
+mangled when the response is written. Framing and hop-by-hop headers
+(`Content-Length`, `Transfer-Encoding`, `Connection`, `Trailer`,
+`Keep-Alive`, `Host`, `Proxy-*`) cannot be set this way.
 
 ### Host matching
 

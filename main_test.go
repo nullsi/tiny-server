@@ -824,3 +824,79 @@ func TestRouteHeadersOnEveryResponse(t *testing.T) {
 		t.Errorf("proxy Cache-Control = %q, want [no-store] only", got)
 	}
 }
+
+// A host catch-all must not shadow a longer generic route: with
+// host-first ordering, {"host":"example.com","path":"/"} served
+// /private/secret.txt unauthenticated even though the generic
+// /private/ route carries basic_auth.
+func TestHostCatchAllDoesNotShadowAuthRoute(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "private"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "private", "secret.txt"), []byte("SECRET"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := testServer(t, Config{Routes: []Route{
+		{Host: "example.com", Path: "/", Root: root},
+		{Path: "/private/", Root: root,
+			BasicAuth: &BasicAuth{Username: "a", Password: "pw"}},
+	}})
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+		"http://example.com/private/secret.txt", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("GET /private/secret.txt on example.com = %d, want 401", rec.Code)
+	}
+}
+
+// The proxy transport must not honor HTTP_PROXY/HTTPS_PROXY from
+// the environment (rerouting credentials), a proxy URL query must
+// be rejected (it leaked into error logs), redirect substitution
+// must use the escaped path in a single pass, and framing headers
+// must not be settable via custom headers.
+func TestProxyRedirectHeaderHardening(t *testing.T) {
+	if _, err := newServer(Config{Routes: []Route{
+		{Path: "/api/", Proxy: "http://127.0.0.1:9000/base?api_key=x"},
+	}}); err == nil {
+		t.Error("proxy URL with ?query accepted, want startup error")
+	}
+	for _, target := range []string{
+		"https://example.com/a b", "https://example.com{paths}",
+		"https://example.com{path",
+	} {
+		if _, err := newServer(Config{Routes: []Route{
+			{Path: "/old/", Redirect: target},
+		}}); err == nil {
+			t.Errorf("redirect target %q accepted, want startup error", target)
+		}
+	}
+	root := t.TempDir()
+	for _, headers := range []map[string]string{
+		{"Content-Length": "5"}, {"Transfer-Encoding": "chunked"},
+		{"Host": "evil.example"}, {"Proxy-Authorization": "x"},
+		{"X-Test": " padded "},
+	} {
+		if _, err := newServer(Config{Routes: []Route{
+			{Path: "/", Root: root, Headers: headers},
+		}}); err == nil {
+			t.Errorf("headers %v accepted, want startup error", headers)
+		}
+	}
+
+	s := testServer(t, Config{Routes: []Route{
+		{Path: "/old/", Redirect: "https://example.com/new{path}", StripPrefix: true},
+	}})
+	for reqPath, want := range map[string]string{
+		"/old/page%3Fadmin=1": "https://example.com/new/page%3Fadmin=1",
+		"/old/a%20b":          "https://example.com/new/a%20b",
+		"/old/%7Buri%7D?x=1":  "https://example.com/new/%7Buri%7D",
+	} {
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+			"http://example.com"+reqPath, nil))
+		if got := rec.Header().Get("Location"); got != want {
+			t.Errorf("GET %s Location = %q, want %q", reqPath, got, want)
+		}
+	}
+}

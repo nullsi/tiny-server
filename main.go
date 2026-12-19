@@ -359,14 +359,19 @@ func newServer(cfg Config) (*server, error) {
 		}
 		s.routes = append(s.routes, routeHandler{route: r, handler: h})
 	}
-	// Most specific first: host-specific routes before generic ones,
-	// longer path prefixes before shorter ones.
+	// Most specific first: longer path prefixes before shorter
+	// ones, host-specific before generic at the same path. Path
+	// must outrank host: with host first, a host catch-all "/"
+	// route shadowed a generic "/private/" route for that host,
+	// serving its files without the basic_auth the generic route
+	// carries — the duplicate-route bypass one level up.
 	sort.SliceStable(s.routes, func(i, j int) bool {
 		a, b := s.routes[i].route, s.routes[j].route
-		if (a.Host != "") != (b.Host != "") {
-			return a.Host != ""
+		la, lb := len(strings.TrimSuffix(a.Path, "/")), len(strings.TrimSuffix(b.Path, "/"))
+		if la != lb {
+			return la > lb
 		}
-		return len(a.Path) > len(b.Path)
+		return a.Host != "" && b.Host == ""
 	})
 	return s, nil
 }
@@ -419,9 +424,20 @@ func (s *server) buildHandler(r Route) (http.Handler, error) {
 			return nil, fmt.Errorf("route %s: redirect status must be 301, 302, 303, 307 or 308, got %d", r.Path, status)
 		}
 		target := r.Redirect
+		if err := validateRedirectTarget(target); err != nil {
+			return nil, fmt.Errorf("route %s: %w", r.Path, err)
+		}
 		h = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			dest := strings.ReplaceAll(target, "{path}", req.URL.Path)
-			dest = strings.ReplaceAll(dest, "{uri}", req.URL.RequestURI())
+			// Substitute the escaped path, in a single pass:
+			// the decoded path would let %3F/%23 in a request
+			// inject a query/fragment into the target (and
+			// %20 emit an invalid Location), and sequential
+			// ReplaceAll would re-substitute a "{uri}" that
+			// arrived inside the path itself.
+			dest := strings.NewReplacer(
+				"{path}", req.URL.EscapedPath(),
+				"{uri}", req.URL.RequestURI(),
+			).Replace(target)
 			http.Redirect(w, req, dest, status)
 		})
 	case r.Proxy != "":
@@ -625,6 +641,13 @@ func newReverseProxy(r Route) (http.Handler, error) {
 	if (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
 		return nil, fmt.Errorf("route %s: proxy must be http(s)://host[:port], got %q", r.Path, target.Redacted())
 	}
+	if target.RawQuery != "" {
+		// A query in the proxy URL would be merged into every
+		// upstream request and printed in full in error logs
+		// (Redacted only covers userinfo), so a "?api_key=..."
+		// there leaks. Don't echo it.
+		return nil, fmt.Errorf("route %s: proxy URL must not contain a ?query", r.Path)
+	}
 	if target.Fragment != "" {
 		// A fragment is never sent to an upstream, so one in the
 		// proxy URL is a config mistake that would be silently
@@ -633,6 +656,12 @@ func newReverseProxy(r Route) (http.Handler, error) {
 	}
 	preserveHost := boolOr(r.PreserveHost, true)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// The default transport honors HTTP_PROXY/HTTPS_PROXY from the
+	// environment, which would reroute upstream requests — client
+	// Authorization and proxy-URL credentials included — through
+	// whatever proxy the environment names. The configured
+	// upstream is the destination; dial it directly.
+	transport.Proxy = nil
 	transport.DialContext = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
 	transport.TLSHandshakeTimeout = 10 * time.Second
 	transport.ExpectContinueTimeout = time.Second
@@ -809,6 +838,32 @@ func validateRouteHost(host string) error {
 	return nil
 }
 
+// validateRedirectTarget rejects a redirect target that would emit
+// a mangled Location: spaces/control characters (Go rewrites them),
+// and placeholders other than {path}/{uri}, which would be sent
+// literally — a typo like {paths} silently redirecting nowhere
+// useful.
+func validateRedirectTarget(target string) error {
+	for i := 0; i < len(target); i++ {
+		if b := target[i]; b <= ' ' || b == 0x7f {
+			return fmt.Errorf("redirect target %q contains spaces or control characters", target)
+		}
+		if target[i] == '{' {
+			end := strings.IndexByte(target[i:], '}')
+			if end < 0 {
+				return fmt.Errorf("redirect target %q has an unclosed placeholder", target)
+			}
+			switch ph := target[i : i+end+1]; ph {
+			case "{path}", "{uri}":
+				i += end
+			default:
+				return fmt.Errorf("redirect target %q: unknown placeholder %s (only {path} and {uri} are supported)", target, ph)
+			}
+		}
+	}
+	return nil
+}
+
 // validateHeaders rejects response headers Go would silently drop
 // or mangle when writing the response: an invalid name (with a
 // space, say) never reaches the client, a CR/LF in the value is
@@ -833,6 +888,21 @@ func validateHeaders(headers map[string]string) error {
 			return fmt.Errorf("headers %q and %q are the same header (names are case-insensitive)", prev, name)
 		}
 		seen[strings.ToLower(name)] = name
+		// Framing and hop-by-hop headers are owned by the server:
+		// a configured Content-Length truncates or hangs the
+		// response, Transfer-Encoding/Connection rewrite its
+		// framing, and Host/Proxy-* are not response headers.
+		switch strings.ToLower(name) {
+		case "content-length", "transfer-encoding", "connection",
+			"trailer", "keep-alive", "host":
+			return fmt.Errorf("header %q must not be set in headers", name)
+		}
+		if strings.HasPrefix(strings.ToLower(name), "proxy-") {
+			return fmt.Errorf("header %q must not be set in headers", name)
+		}
+		if v := headers[name]; v != strings.Trim(v, " \t") {
+			return fmt.Errorf("header %q: value has leading or trailing whitespace, which would be silently trimmed", name)
+		}
 		for i := 0; i < len(headers[name]); i++ {
 			if b := headers[name][i]; b != '\t' && (b < 0x20 || b == 0x7f) {
 				return fmt.Errorf("header %q: value contains control characters", name)
